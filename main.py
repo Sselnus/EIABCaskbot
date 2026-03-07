@@ -125,6 +125,31 @@ class DB:
                     await cur.execute("UPDATE questions SET status = %s WHERE id = %s", (status, qid))
                 await conn.commit()
 
+    @staticmethod
+    async def set_pending_followup(user_id: int, qid: int):
+        async with await get_db_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "INSERT INTO users (user_id, pending_followup_id) VALUES (%s, %s) ON CONFLICT (user_id) DO UPDATE SET pending_followup_id = %s",
+                    (user_id, qid, qid)
+                )
+                await conn.commit()
+
+    @staticmethod
+    async def get_pending_followup(user_id: int) -> Optional[int]:
+        async with await get_db_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT pending_followup_id FROM users WHERE user_id = %s", (user_id,))
+                row = await cur.fetchone()
+                return row['pending_followup_id'] if row else None
+
+    @staticmethod
+    async def clear_pending_followup(user_id: int):
+        async with await get_db_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
+                await conn.commit()
+
 # 4. Utilities
 def esc(text: str) -> str:
     return html.escape(text)
