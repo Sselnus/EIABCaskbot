@@ -3,8 +3,7 @@ import os
 import html
 import asyncio
 import re
-from datetime import datetime
-from typing import Optional
+from typing import Optional, Tuple
 
 import psycopg
 from psycopg.rows import dict_row
@@ -26,9 +25,9 @@ from telegram.ext import (
     ContextTypes,
     filters
 )
-from telegram.error import Forbidden
+from telegram.error import Forbidden, BadRequest
 
-# 1. Load configuration
+# 1. Configuration
 load_dotenv()
 
 def get_int_env(key: str, default: int) -> int:
@@ -60,7 +59,7 @@ async def get_db_conn():
     return await psycopg.AsyncConnection.connect(DATABASE_URL, row_factory=dict_row)
 
 async def init_db():
-    """Initializes the database schema if it doesn't exist."""
+    """Initializes the database schema."""
     async with await get_db_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute("""
@@ -68,6 +67,7 @@ async def init_db():
                     id SERIAL PRIMARY KEY,
                     user_id BIGINT NOT NULL,
                     scholar_id BIGINT,
+                    scholar_name TEXT, 
                     parent_id INTEGER,
                     question_text TEXT NOT NULL,
                     answer_text TEXT,
@@ -101,31 +101,53 @@ class DB:
                 return await cur.fetchone()
 
     @staticmethod
-    async def update_status(qid: int, status: str, scholar_id: Optional[int] = None, answer: Optional[str] = None):
+    async def assign_scholar(qid: int, scholar_id: int, scholar_name: str):
+        """Assigns a scholar and sets status to answering."""
         async with await get_db_conn() as conn:
             async with conn.cursor() as cur:
-                if status == "answered":
-                    await cur.execute(
-                        "UPDATE questions SET status = %s, answer_text = %s, answered_at = NOW() WHERE id = %s",
-                        (status, answer, qid)
-                    )
-                elif scholar_id:
-                    await cur.execute(
-                        "UPDATE questions SET status = %s, scholar_id = %s WHERE id = %s",
-                        (status, scholar_id, qid)
-                    )
-                else:
-                    await cur.execute("UPDATE questions SET status = %s WHERE id = %s", (status, qid))
+                await cur.execute(
+                    "UPDATE questions SET status = 'answering', scholar_id = %s, scholar_name = %s WHERE id = %s",
+                    (scholar_id, scholar_name, qid)
+                )
+                await conn.commit()
+
+    @staticmethod
+    async def save_answer(qid: int, answer: str):
+        """Saves the answer and marks as answered."""
+        async with await get_db_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE questions SET status = 'answered', answer_text = %s, answered_at = NOW() WHERE id = %s",
+                    (answer, qid)
+                )
+                await conn.commit()
+
+    @staticmethod
+    async def update_status(qid: int, status: str):
+        """Generic status update (approved/rejected)."""
+        async with await get_db_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("UPDATE questions SET status = %s WHERE id = %s", (status, qid))
                 await conn.commit()
 
 # 4. Utilities
 def esc(text: str) -> str:
+    """Escape HTML."""
+    if not text: return ""
     return html.escape(text)
 
+def get_scholar_display_name(user) -> str:
+    """Helper to get a display name/handle."""
+    if user.username:
+        return f"@{user.username}"
+    return user.first_name
+
 # 5. Handlers
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 <b>Welcome!</b>\n\nSend me your question anonymously, and I will forward it to scholars for review.",
+        "👋 <b>Welcome!</b>\n\n"
+        "Send me your question anonymously. It will be reviewed and forwarded to our scholars.",
         parse_mode=constants.ParseMode.HTML
     )
 
@@ -134,6 +156,8 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     user_id = update.effective_user.id
     text = update.message.text
+    
+    # Check if this is a follow-up
     parent_id = context.user_data.pop("pending_followup_parent", None)
     
     qid = await DB.insert_question(user_id, text, parent_id)
@@ -144,35 +168,53 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         InlineKeyboardButton("❌ Reject", callback_data=f"adm_rej_{qid}")
     ]]
     
+    # UI: Show Ref ID if it's a follow-up
     title = f"📥 <b>{'Follow-up' if parent_id else 'New Question'} #ID_{qid}</b>"
-    if parent_id: title += f" (Ref: #ID_{parent_id})"
+    if parent_id: 
+        title += f"\n(Ref: #ID_{parent_id})"
     
-    await context.bot.send_message(
-        chat_id=ADMIN_GROUP_ID,
-        text=f"{title}\n\n{esc(text)}",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode=constants.ParseMode.HTML
-    )
-    
-    msg = "Your follow-up has been sent!" if parent_id else "✅ Question sent for review! I'll notify you once it's approved."
-    await update.message.reply_text(msg)
+    try:
+        await context.bot.send_message(
+            chat_id=ADMIN_GROUP_ID,
+            text=f"{title}\n\n{esc(text)}",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode=constants.ParseMode.HTML
+        )
+        msg = "Your follow-up has been sent!" if parent_id else "✅ Question sent for review! I'll notify you when it's answered."
+        await update.message.reply_text(msg)
+    except Exception as e:
+        logger.error(f"Failed to send to admin: {e}")
+        await update.message.reply_text("❌ Error sending question. Please try again later.")
 
 async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     
-    _, action, qid = query.data.split("_")
-    qid = int(qid)
+    data_parts = query.data.split("_")
+    action = data_parts[1]
+    qid = int(data_parts[2])
     
     q = await DB.get_question(qid)
-    if not q or q['status'] != 'pending': return
+    if not q:
+        await query.edit_message_text("❌ Error: Question not found.")
+        return
+        
+    if q['status'] != 'pending': 
+        await query.edit_message_text(f"⚠️ Already processed. Status: {q['status']}")
+        return
 
     admin_name = update.effective_user.first_name
     
     if action == "app":
         await DB.update_status(qid, "approved")
-        await query.edit_message_text(f"✅ Approved by {admin_name}\n\n{esc(q['question_text'])}", parse_mode=constants.ParseMode.HTML)
         
+        # Admin feedback
+        await query.edit_message_text(
+            f"✅ <b>Approved by {admin_name}</b>\n\n{esc(q['question_text'])}", 
+            parse_mode=constants.ParseMode.HTML
+        )
+        
+        # User feedback
         try:
             await context.bot.send_message(q['user_id'], "✅ Your question was approved and is now with the scholars!")
         except Forbidden: pass
@@ -181,7 +223,10 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await route_to_scholars(context, q)
     else:
         await DB.update_status(qid, "rejected")
-        await query.edit_message_text(f"❌ Rejected by {admin_name}\n\n{esc(q['question_text'])}", parse_mode=constants.ParseMode.HTML)
+        await query.edit_message_text(
+            f"❌ <b>Rejected by {admin_name}</b>\n\n{esc(q['question_text'])}", 
+            parse_mode=constants.ParseMode.HTML
+        )
         if NOTIFY_REJECTED:
             try: await context.bot.send_message(q['user_id'], "❌ Sorry, your question was not approved for answering.")
             except Forbidden: pass
@@ -190,25 +235,46 @@ async def route_to_scholars(context, q):
     qid = q['id']
     is_fup = bool(q['parent_id'])
     
-    # If follow-up, try to find original scholar
+    text_header = f"❓ <b>Question #ID_{qid}</b>"
+    keyboard = []
+    
     if is_fup:
         parent = await DB.get_question(q['parent_id'])
+        
+        # FIX: Even for follow-ups, we send a generic routing first, 
+        # but we tag the specific scholar if we know them.
+        
         if parent and parent['scholar_id']:
-            scholar_id = parent['scholar_id']
-            await DB.update_status(qid, "answering", scholar_id=scholar_id)
+            # Assign explicitly in DB to the original scholar first
+            scholar_name = parent.get('scholar_name', 'Scholar')
+            await DB.assign_scholar(qid, parent['scholar_id'], scholar_name)
+            
+            # Button allows others to override if original is busy
+            keyboard = [[InlineKeyboardButton("🙋 Take Over (Override)", callback_data=f"sch_force_{qid}")]]
+            
+            text_header = (
+                f"🔄 <b>Follow-up #ID_{qid}</b>\n"
+                f"<i>Ref: #ID_{q['parent_id']}</i>\n"
+                f"Assigned to: {scholar_name} (ID: {parent['scholar_id']})"
+            )
+            
+            # Send message tagging the user if possible
             await context.bot.send_message(
                 chat_id=SCHOLARS_GROUP_ID,
-                text=f"🔄 <b>Follow-up #ID_{qid}</b> (Original #ID_{q['parent_id']})\nRouting to previous scholar.\n\n{esc(q['question_text'])}\n\n💬 Please <b>REPLY</b> with your answer.",
-                reply_markup=ForceReply(selective=True),
+                text=f"{text_header}\n\n{esc(q['question_text'])}\n\n"
+                     f"👉 {scholar_name}, please <b>REPLY</b> to answer.\n"
+                     f"⚠️ Others: Click button to take over if needed.",
+                reply_markup=InlineKeyboardMarkup(keyboard),
                 parse_mode=constants.ParseMode.HTML
             )
             return
 
-    # Normal routing or no previous scholar found
+    # Default routing for new questions or unassigned follow-ups
     keyboard = [[InlineKeyboardButton("🙋 Claim & Answer", callback_data=f"sch_claim_{qid}")]]
+    
     await context.bot.send_message(
         chat_id=SCHOLARS_GROUP_ID,
-        text=f"❓ <b>{'Follow-up' if is_fup else 'Question'} #ID_{qid}</b>\n\n{esc(q['question_text'])}",
+        text=f"{text_header}\n\n{esc(q['question_text'])}",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode=constants.ParseMode.HTML
     )
@@ -217,28 +283,58 @@ async def handle_scholar_claim(update: Update, context: ContextTypes.DEFAULT_TYP
     query = update.callback_query
     await query.answer()
     
-    qid = int(query.data.split("_")[2])
+    data = query.data.split("_")
+    action = data[1] # 'claim' or 'force'
+    qid = int(data[2])
+    
     scholar = update.effective_user
+    scholar_name = get_scholar_display_name(scholar)
     
     q = await DB.get_question(qid)
-    if not q or q['status'] != 'approved':
-        await query.answer("Already claimed or processed.", show_alert=True)
+    
+    # Validation checks
+    if not q:
+        await query.answer("Question not found.", show_alert=True)
         return
 
-    await DB.update_status(qid, "answering", scholar_id=scholar.id)
-    await query.edit_message_text(f"🔒 <b>Claimed by @{scholar.username or scholar.first_name}</b>\n\n{esc(q['question_text'])}", parse_mode=constants.ParseMode.HTML)
+    # If simple claim, check if already taken
+    if action == "claim" and q['status'] != 'approved':
+        await query.edit_message_text(
+            f"⚠️ <b>Already claimed or processed.</b>\n\n{esc(q['question_text'])}", 
+            parse_mode=constants.ParseMode.HTML
+        )
+        return
+        
+    # Apply assignment
+    await DB.assign_scholar(qid, scholar.id, scholar_name)
     
+    # Update the message in the group
+    claim_text = f"🔒 <b>Claimed by {scholar_name}</b>"
+    if action == "force":
+        claim_text = f"🔄 <b>Taken over by {scholar_name}</b>"
+
+    await query.edit_message_text(
+        f"{claim_text}\n#ID_{qid}\n\n{esc(q['question_text'])}", 
+        parse_mode=constants.ParseMode.HTML
+    )
+    
+    # Prompt specific user to reply
     await context.bot.send_message(
         chat_id=SCHOLARS_GROUP_ID,
-        text=f"💬 @{scholar.username or scholar.first_name}, please <b>REPLY</b> to this message with your answer for #ID_{qid}.",
+        text=f"💬 {scholar_name}, please <b>REPLY</b> to this message with your answer for #ID_{qid}.",
         reply_markup=ForceReply(selective=True),
         parse_mode=constants.ParseMode.HTML
     )
 
 async def handle_scholar_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message.reply_to_message or update.effective_chat.id != SCHOLARS_GROUP_ID: return
+    # Ensure it's a reply in the scholars group
+    if update.effective_chat.id != SCHOLARS_GROUP_ID: return
+    if not update.message.reply_to_message: return
     
+    # ROBUSTNESS: Check both the replied text (if available) and the text of the reply object
     replied_text = update.message.reply_to_message.text or ""
+    
+    # Extract ID
     match = re.search(r"#ID_(\d+)", replied_text)
     if not match: return
     
@@ -247,33 +343,76 @@ async def handle_scholar_reply(update: Update, context: ContextTypes.DEFAULT_TYP
     scholar_id = update.effective_user.id
     
     q = await DB.get_question(qid)
-    if not q or q['status'] != 'answering' or q['scholar_id'] != scholar_id: return
     
-    await DB.update_status(qid, "answered", answer=answer)
+    if not q: return
+    if q['status'] != 'answering':
+        await update.message.reply_text("⚠️ This question is not in 'answering' status (maybe already answered?).")
+        return
+
+    # LOCK CHECK: Only the assigned scholar can answer
+    if q['scholar_id'] != scholar_id:
+        await update.message.reply_text(
+            f"✋ This question is assigned to {q.get('scholar_name', 'another scholar')}.\n"
+            f"If you want to answer, please find the main message and click 'Take Over'."
+        )
+        return
+    
+    # Save Answer
+    await DB.save_answer(qid, answer)
     await update.message.reply_text("✅ Answer published!")
     
     # Notify User
     fup_kb = [[InlineKeyboardButton("💬 Ask Follow-up", callback_data=f"usr_fup_{qid}")]]
     try:
+        user_msg = (
+            f"🌟 <b>New Reply</b>\n\n"
+            f"<b>Q:</b> {esc(q['question_text'])}\n\n"
+            f"<b>A:</b> {esc(answer)}\n\n"
+            f"<i>Answered by: {esc(q.get('scholar_name', 'Scholar'))}</i>"
+        )
         await context.bot.send_message(
             q['user_id'],
-            f"🌟 <b>Your question has been answered!</b>\n\n<b>Q:</b> {esc(q['question_text'])}\n\n<b>A:</b> {esc(answer)}",
+            user_msg,
             reply_markup=InlineKeyboardMarkup(fup_kb),
             parse_mode=constants.ParseMode.HTML
         )
     except Forbidden: pass
     
-    # Post to Channel (Only for original questions, or maybe all?)
-    channel_text = f"❓ <b>Question:</b>\n{esc(q['question_text'])}\n\n💡 <b>Answer:</b>\n<tg-spoiler>{esc(answer)}</tg-spoiler>"
-    await context.bot.send_message(chat_id=PUBLIC_CHANNEL_ID, text=channel_text, parse_mode=constants.ParseMode.HTML)
+    # Post to Public Channel
+    if PUBLIC_CHANNEL_ID:
+        channel_text = ""
+        
+        # Add context if it's a follow-up
+        if q['parent_id']:
+            parent = await DB.get_question(q['parent_id'])
+            if parent:
+                channel_text += f"📜 <b>Context:</b> <i>{esc(parent['question_text'][:100])}...</i>\n\n"
+        
+        channel_text += (
+            f"❓ <b>Question:</b>\n{esc(q['question_text'])}\n\n"
+            f"💡 <b>Answer:</b>\n<tg-spoiler>{esc(answer)}</tg-spoiler>"
+        )
+        
+        try:
+            await context.bot.send_message(chat_id=PUBLIC_CHANNEL_ID, text=channel_text, parse_mode=constants.ParseMode.HTML)
+        except Exception as e:
+            logger.error(f"Failed to post to channel: {e}")
 
 async def handle_user_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     
-    _, _, qid = query.data.split("_")
-    context.user_data["pending_followup_parent"] = int(qid)
-    await query.message.reply_text("💬 Send your follow-up below, and I'll forward it.")
+    try:
+        _, _, qid = query.data.split("_")
+        context.user_data["pending_followup_parent"] = int(qid)
+        await query.message.reply_text(
+            "💬 <b>Follow-up Mode</b>\n\n"
+            "Please type your follow-up question now. I will link it to the previous answer.",
+            parse_mode=constants.ParseMode.HTML
+        )
+    except Exception as e:
+        logger.error(e)
+        await query.message.reply_text("❌ Error initiating follow-up.")
 
 # 6. Health Check
 async def handle_health(request):
@@ -290,29 +429,42 @@ async def start_health_server():
 
 # 7. Main
 async def main():
-    if not TOKEN or not DATABASE_URL:
-        logger.error("Missing critical environment variables!")
+    if not TOKEN:
+        logger.error("Missing TELEGRAM_BOT_TOKEN")
+        return
+    if not DATABASE_URL:
+        logger.error("Missing DATABASE_URL")
         return
 
     await init_db()
+    
+    # Start health server in background
     asyncio.create_task(start_health_server())
 
     app = Application.builder().token(TOKEN).build()
     
+    # Commands
     app.add_handler(CommandHandler("start", start_cmd))
+    
+    # Messages
     app.add_handler(MessageHandler(filters.TEXT & filters.ChatType.PRIVATE, handle_user_message))
     app.add_handler(MessageHandler(filters.REPLY & filters.Chat(SCHOLARS_GROUP_ID), handle_scholar_reply))
+    
+    # Callbacks
     app.add_handler(CallbackQueryHandler(handle_admin_callback, pattern="^adm_"))
-    app.add_handler(CallbackQueryHandler(handle_scholar_claim, pattern="^sch_claim_"))
+    app.add_handler(CallbackQueryHandler(handle_scholar_claim, pattern="^sch_"))
     app.add_handler(CallbackQueryHandler(handle_user_callback, pattern="^usr_fup_"))
 
     logger.info("Bot starting...")
     await app.initialize()
     await app.start()
-    await app.updater.start_polling()
+    await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     
-    # Keep alive
+    # Keep alive indefinitely
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
