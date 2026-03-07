@@ -229,12 +229,17 @@ def fmt_answer_for_user(question_text: str, answer_text: str, qid: int) -> str:
         f"<i>Ref: <code>#{qid}</code></i>"
     )
 
-def fmt_channel_post(question_text: str, answer_text: str) -> str:
+def fmt_channel_post(q: dict, answer_text: str) -> str:
+    parent_part = f"↳ Follow-up to <code>#{q['parent_id']}</code>\n" if q.get('parent_id') else ""
+    title = "🔁 <b>Follow-up Question</b>" if q.get('parent_id') else "📥 <b>New Question</b>"
+    
     return (
-        f"❓ <b>Question</b>\n"
-        f"{esc(question_text)}\n\n"
-        f"💡 <b>Answer</b>\n"
-        f"<tg-spoiler>{esc(answer_text)}</tg-spoiler>"
+        f"{title} <code>#{q['id']}</code>\n"
+        f"{parent_part}"
+        f"{DIV}\n"
+        f"❓ <b>Question:</b>\n{esc(q['question_text'])}\n\n"
+        f"💡 <b>Answer:</b>\n<tg-spoiler>{esc(answer_text)}</tg-spoiler>\n"
+        f"{DIV}"
     )
 
 def esc(text: str) -> str:
@@ -482,7 +487,7 @@ async def handle_scholar_reply(update: Update, context: ContextTypes.DEFAULT_TYP
     # Post to public channel
     await context.bot.send_message(
         chat_id=PUBLIC_CHANNEL_ID,
-        text=fmt_channel_post(q['question_text'], answer),
+        text=fmt_channel_post(q, answer),
         parse_mode=constants.ParseMode.HTML
     )
 
