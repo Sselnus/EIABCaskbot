@@ -31,12 +31,21 @@ from telegram.error import Forbidden
 # 1. Load configuration
 load_dotenv()
 
+def get_int_env(key: str, default: int) -> int:
+    val = os.getenv(key, "")
+    if not val or not val.strip():
+        return default
+    try:
+        return int(val.strip())
+    except ValueError:
+        return default
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", 0))
-SCHOLARS_GROUP_ID = int(os.getenv("SCHOLARS_GROUP_ID", 0))
-PUBLIC_CHANNEL_ID = int(os.getenv("PUBLIC_CHANNEL_ID", 0))
+ADMIN_GROUP_ID = get_int_env("ADMIN_GROUP_ID", 0)
+SCHOLARS_GROUP_ID = get_int_env("SCHOLARS_GROUP_ID", 0)
+PUBLIC_CHANNEL_ID = get_int_env("PUBLIC_CHANNEL_ID", 0)
 DATABASE_URL = os.getenv("DATABASE_URL")
-PORT = int(os.getenv("PORT", 10000))
+PORT = get_int_env("PORT", 10000)
 NOTIFY_REJECTED = os.getenv("NOTIFY_REJECTED_QUESTION", "False").lower() == "true"
 
 # 2. Logging
