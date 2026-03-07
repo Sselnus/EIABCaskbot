@@ -143,12 +143,13 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     text = update.message.text
     logger.info(f"User Message: Received from {user_id}. Text: {text[:50]}...")
     
-    # 1. Check user_data (for very recent clicks)
-    parent_id = context.user_data.pop("pending_followup_parent", None)
+    # 1. Check DB for persistent follow-up state (bulletproof)
+    parent_id = await DB.get_pending_followup(user_id)
     if parent_id:
-        logger.info(f"User Message: Found parent_id {parent_id} in user_data")
+        logger.info(f"User Message: Found parent_id {parent_id} in DB")
+        await DB.clear_pending_followup(user_id)
     
-    # 2. Check if replying to ANY bot message with an ID
+    # 2. Backup: Check if replying to ANY bot message with an ID (if DB state was somehow missed)
     if not parent_id and update.message.reply_to_message:
         replied_text = update.message.reply_to_message.text or ""
         logger.info(f"User Message: Reply detected. Replied text: {replied_text[:50]}...")
