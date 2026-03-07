@@ -56,6 +56,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+BOT_USERNAME = "" # Populated at startup
+
+def get_msg_link(chat_id: int, msg_id: int) -> str:
+    if not msg_id: return ""
+    cid_str = str(chat_id)
+    if cid_str.startswith("-100"):
+        cid_str = cid_str[4:]
+    return f"https://t.me/c/{cid_str}/{msg_id}"
+
 # ─────────────────────────────────────────
 # 3. Database Layer
 # ─────────────────────────────────────────
@@ -204,15 +213,16 @@ def fmt_scholars_question(qid: int, text: str) -> str:
         f"🙋 Claim to answer this question."
     )
 
-def fmt_scholars_followup(qid: int, parent_id: int, text: str, scholar_id: Optional[int] = None) -> str:
+def fmt_scholars_followup(qid: int, parent_id: int, text: str, scholar_id: Optional[int] = None, parent_msg_id: Optional[int] = None) -> str:
     routing = (
         f"📌 Routed to previous scholar (<a href='tg://user?id={scholar_id}'>view</a>)."
         if scholar_id
         else "🙋 Claim to answer this follow-up."
     )
+    parent_link = f"<a href='{get_msg_link(SCHOLARS_GROUP_ID, parent_msg_id)}'>#{parent_id}</a>" if parent_msg_id else f"#{parent_id}"
     return (
         f"🔁 <b>Follow-up Question</b>  <code>#{qid}</code>\n"
-        f"↳ Original: <code>#{parent_id}</code>\n"
+        f"↳ Original: {parent_link}\n"
         f"{DIV}\n"
         f"{esc(text)}\n"
         f"{DIV}\n"
@@ -229,18 +239,31 @@ def fmt_answer_for_user(question_text: str, answer_text: str, qid: int) -> str:
         f"<i>Ref: <code>#{qid}</code></i>"
     )
 
-def fmt_channel_post(q: dict, answer_text: str) -> str:
-    parent_part = f"↳ Follow-up to <code>#{q['parent_id']}</code>\n" if q.get('parent_id') else ""
-    title = "🔁 <b>Follow-up Question</b>" if q.get('parent_id') else "📥 <b>New Question</b>"
+def fmt_channel_post(q: dict, answer_text: str, parent_msg_id: Optional[int] = None):
+    qid = q['id']
+    is_fup = bool(q.get('parent_id'))
     
-    return (
-        f"{title} <code>#{q['id']}</code>\n"
-        f"{parent_part}"
+    parent_link = ""
+    if is_fup and parent_msg_id:
+        parent_link = f"\n↳ <i>Refers to <a href='{get_msg_link(PUBLIC_CHANNEL_ID, parent_msg_id)}'>#{q['parent_id']}</a></i>"
+
+    header = f"❓ <b>Question</b> <code>#{qid}</code>"
+    if is_fup:
+        header = f"🔁 <b>Follow-up</b> <code>#{qid}</code>{parent_link}"
+    
+    text = (
+        f"{header}\n"
         f"{DIV}\n"
-        f"❓ <b>Question:</b>\n{esc(q['question_text'])}\n\n"
-        f"💡 <b>Answer:</b>\n<tg-spoiler>{esc(answer_text)}</tg-spoiler>\n"
-        f"{DIV}"
+        f"{esc(q['question_text'])}\n"
+        f"{DIV}\n"
+        f"💡 <b>Answer</b>\n"
+        f"<tg-spoiler>{esc(answer_text)}</tg-spoiler>"
     )
+    
+    keyboard = [[
+        InlineKeyboardButton("🔁 Ask Follow-up", url=f"https://t.me/{BOT_USERNAME}?start=fup_{qid}")
+    ]]
+    return text, InlineKeyboardMarkup(keyboard)
 
 def esc(text: str) -> str:
     return html.escape(text)
@@ -251,6 +274,19 @@ def esc(text: str) -> str:
 # ─────────────────────────────────────────
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.args and context.args[0].startswith("fup_"):
+        try:
+            parent_id = int(context.args[0].split("_")[1])
+            await DB.set_pending_followup(update.effective_user.id, parent_id)
+            await update.message.reply_text(
+                f"🔁 <b>Follow-up for question #{parent_id}</b>\n\n"
+                "Please send your follow-up question now.",
+                parse_mode=constants.ParseMode.HTML
+            )
+            return
+        except (IndexError, ValueError):
+            pass
+
     await update.message.reply_text(
         "👋 <b>Welcome!</b>\n\n"
         "Send me your question anonymously and I'll forward it to scholars for review.\n\n"
@@ -386,7 +422,7 @@ async def route_to_scholars(context, q):
 
         sent = await context.bot.send_message(
             chat_id=SCHOLARS_GROUP_ID,
-            text=fmt_scholars_followup(qid, q['parent_id'], q['question_text'], scholar_id=scholar_id),
+            text=fmt_scholars_followup(qid, q['parent_id'], q['question_text'], scholar_id=scholar_id, parent_msg_id=parent['scholars_msg_id']),
             reply_markup=ForceReply(selective=True),
             reply_parameters=reply_params,
             parse_mode=constants.ParseMode.HTML
@@ -397,7 +433,7 @@ async def route_to_scholars(context, q):
     # Normal routing (new question, or follow-up with no previous scholar)
     keyboard = [[InlineKeyboardButton("🙋 Claim & Answer", callback_data=f"sch_claim_{qid}")]]
     msg_text = (
-        fmt_scholars_followup(qid, q['parent_id'], q['question_text'])
+        fmt_scholars_followup(qid, q['parent_id'], q['question_text'], parent_msg_id=parent['scholars_msg_id'] if parent else None)
         if is_fup
         else fmt_scholars_question(qid, q['question_text'])
     )
@@ -484,12 +520,37 @@ async def handle_scholar_reply(update: Update, context: ContextTypes.DEFAULT_TYP
     except Forbidden:
         pass
 
-    # Post to public channel
-    await context.bot.send_message(
-        chat_id=PUBLIC_CHANNEL_ID,
-        text=fmt_channel_post(q, answer),
-        parse_mode=constants.ParseMode.HTML
-    )
+    # Post to public channel (with fallback if threading fails)
+    channel_reply_params = None
+    parent_pub_msg_id = None
+    if q.get('parent_id'):
+        parent = await DB.get_question(q['parent_id'])
+        if parent:
+            parent_pub_msg_id = parent.get('public_msg_id')
+            if parent_pub_msg_id:
+                channel_reply_params = ReplyParameters(message_id=parent_pub_msg_id)
+
+    msg_text, msg_markup = fmt_channel_post(q, answer, parent_pub_msg_id)
+
+    try:
+        sent_public = await context.bot.send_message(
+            chat_id=PUBLIC_CHANNEL_ID,
+            text=msg_text,
+            reply_markup=msg_markup,
+            reply_parameters=channel_reply_params,
+            parse_mode=constants.ParseMode.HTML
+        )
+    except Exception as e:
+        logger.warning(f"Public channel post with threading failed: {e}. Retrying without threading.")
+        sent_public = await context.bot.send_message(
+            chat_id=PUBLIC_CHANNEL_ID,
+            text=msg_text,
+            reply_markup=msg_markup,
+            parse_mode=constants.ParseMode.HTML
+        )
+
+    # Save the public message ID (for future follow-ups to reply to)
+    await DB.save_public_msg_id(qid, sent_public.message_id)
 
 
 async def handle_user_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -548,6 +609,12 @@ async def main():
     asyncio.create_task(start_health_server())
 
     app = Application.builder().token(TOKEN).build()
+    
+    # Pre-fetch bot username for construction of deep-links
+    await app.initialize()
+    global BOT_USERNAME
+    BOT_USERNAME = (await app.bot.get_me()).username
+    logger.info(f"Bot initialized as @{BOT_USERNAME}")
 
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & filters.ChatType.PRIVATE, handle_user_message))
