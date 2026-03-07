@@ -3,7 +3,6 @@ import os
 import html
 import asyncio
 import re
-from datetime import datetime
 from typing import Optional
 
 import psycopg
@@ -16,6 +15,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ForceReply,
+    ReplyParameters,
     constants
 )
 from telegram.ext import (
@@ -55,7 +55,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ─────────────────────────────────────────
 # 3. Database Layer
+# ─────────────────────────────────────────
+
 async def get_db_conn():
     return await psycopg.AsyncConnection.connect(DATABASE_URL, row_factory=dict_row)
 
@@ -73,7 +76,8 @@ async def init_db():
                     answer_text TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at TIMESTAMPTZ DEFAULT NOW(),
-                    answered_at TIMESTAMPTZ
+                    answered_at TIMESTAMPTZ,
+                    scholars_msg_id BIGINT
                 );
                 CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status);
 
@@ -82,8 +86,14 @@ async def init_db():
                     pending_followup_id INTEGER
                 );
             """)
+            # Migration: add scholars_msg_id if it doesn't exist yet
+            await cur.execute("""
+                ALTER TABLE questions
+                ADD COLUMN IF NOT EXISTS scholars_msg_id BIGINT;
+            """)
             await conn.commit()
     logger.info("Database initialized.")
+
 
 class DB:
     @staticmethod
@@ -126,6 +136,16 @@ class DB:
                 await conn.commit()
 
     @staticmethod
+    async def save_scholars_msg_id(qid: int, msg_id: int):
+        async with await get_db_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE questions SET scholars_msg_id = %s WHERE id = %s",
+                    (msg_id, qid)
+                )
+                await conn.commit()
+
+    @staticmethod
     async def set_pending_followup(user_id: int, qid: int):
         async with await get_db_conn() as conn:
             async with conn.cursor() as cur:
@@ -150,195 +170,348 @@ class DB:
                 await cur.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
                 await conn.commit()
 
-# 4. Utilities
+
+# ─────────────────────────────────────────
+# 4. Message Templates
+# ─────────────────────────────────────────
+
+DIV = "─" * 20
+
+def fmt_new_question(qid: int, text: str) -> str:
+    return (
+        f"📥 <b>New Question</b>  <code>#{qid}</code>\n"
+        f"{DIV}\n"
+        f"{esc(text)}\n"
+        f"{DIV}"
+    )
+
+def fmt_followup_question(qid: int, parent_id: int, text: str) -> str:
+    return (
+        f"🔁 <b>Follow-up Question</b>  <code>#{qid}</code>\n"
+        f"↳ Refers to <code>#{parent_id}</code>\n"
+        f"{DIV}\n"
+        f"{esc(text)}\n"
+        f"{DIV}"
+    )
+
+def fmt_scholars_question(qid: int, text: str) -> str:
+    return (
+        f"❓ <b>Question</b>  <code>#{qid}</code>\n"
+        f"{DIV}\n"
+        f"{esc(text)}\n"
+        f"{DIV}\n"
+        f"🙋 Claim to answer this question."
+    )
+
+def fmt_scholars_followup(qid: int, parent_id: int, text: str, scholar_id: Optional[int] = None) -> str:
+    routing = (
+        f"📌 Routed to previous scholar (<a href='tg://user?id={scholar_id}'>view</a>)."
+        if scholar_id
+        else "🙋 Claim to answer this follow-up."
+    )
+    return (
+        f"🔁 <b>Follow-up Question</b>  <code>#{qid}</code>\n"
+        f"↳ Original: <code>#{parent_id}</code>\n"
+        f"{DIV}\n"
+        f"{esc(text)}\n"
+        f"{DIV}\n"
+        f"{routing}"
+    )
+
+def fmt_answer_for_user(question_text: str, answer_text: str, qid: int) -> str:
+    return (
+        f"🌟 <b>Your Question Has Been Answered</b>\n"
+        f"{DIV}\n"
+        f"🔹 <b>Q:</b> {esc(question_text)}\n\n"
+        f"💡 <b>A:</b> {esc(answer_text)}\n"
+        f"{DIV}\n"
+        f"<i>Ref: <code>#{qid}</code></i>"
+    )
+
+def fmt_channel_post(question_text: str, answer_text: str) -> str:
+    return (
+        f"❓ <b>Question</b>\n"
+        f"{esc(question_text)}\n\n"
+        f"💡 <b>Answer</b>\n"
+        f"<tg-spoiler>{esc(answer_text)}</tg-spoiler>"
+    )
+
 def esc(text: str) -> str:
     return html.escape(text)
 
+
+# ─────────────────────────────────────────
 # 5. Handlers
+# ─────────────────────────────────────────
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 <b>Welcome!</b>\n\nSend me your question anonymously, and I will forward it to scholars for review.",
+        "👋 <b>Welcome!</b>\n\n"
+        "Send me your question anonymously and I'll forward it to scholars for review.\n\n"
+        "You'll be notified once it's answered.",
         parse_mode=constants.ParseMode.HTML
     )
 
+
 async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message.text: return
-    
+    if not update.message.text:
+        return
+
     user_id = update.effective_user.id
     text = update.message.text
     logger.info(f"User Message: Received from {user_id}. Text: {text[:50]}...")
-    
-    # 1. Check DB for persistent follow-up state (bulletproof)
+
+    # 1. Check DB for persistent follow-up state
     parent_id = await DB.get_pending_followup(user_id)
     if parent_id:
         logger.info(f"User Message: Found parent_id {parent_id} in DB")
         await DB.clear_pending_followup(user_id)
-    
-    # 2. Backup: Check if replying to ANY bot message with an ID (if DB state was somehow missed)
+
+    # 2. Backup: Check if replying to a bot message containing an ID
     if not parent_id and update.message.reply_to_message:
         replied_text = update.message.reply_to_message.text or ""
         logger.info(f"User Message: Reply detected. Replied text: {replied_text[:50]}...")
-        match = re.search(r"#ID_(\d+)", replied_text)
+        match = re.search(r"#(\d+)", replied_text)
         if match:
             parent_id = int(match.group(1))
             logger.info(f"User Message: Found parent_id {parent_id} via Regex in reply")
-    
+
     qid = await DB.insert_question(user_id, text, parent_id)
-    
+
     # Notify Admin
     keyboard = [[
         InlineKeyboardButton("✅ Approve", callback_data=f"adm_app_{qid}"),
         InlineKeyboardButton("❌ Reject", callback_data=f"adm_rej_{qid}")
     ]]
-    
-    title = f"📥 <b>{'Follow-up' if parent_id else 'New Question'} #ID_{qid}</b>"
-    if parent_id: title += f" (Ref: #ID_{parent_id})"
-    
+
+    msg_text = (
+        fmt_followup_question(qid, parent_id, text)
+        if parent_id
+        else fmt_new_question(qid, text)
+    )
+
     await context.bot.send_message(
         chat_id=ADMIN_GROUP_ID,
-        text=f"{title}\n\n{esc(text)}",
+        text=msg_text,
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode=constants.ParseMode.HTML
     )
-    
-    msg = "Your follow-up has been sent!" if parent_id else "✅ Question sent for review! I'll notify you once it's approved."
-    await update.message.reply_text(msg)
+
+    reply = (
+        "🔁 Your follow-up has been sent for review!"
+        if parent_id
+        else "✅ Question sent for review! You'll be notified once it's approved."
+    )
+    await update.message.reply_text(reply)
+
 
 async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     _, action, qid = query.data.split("_")
     qid = int(qid)
-    
-    q = await DB.get_question(qid)
-    if not q or q['status'] != 'pending': return
 
-    admin_name = update.effective_user.first_name
-    
+    q = await DB.get_question(qid)
+    if not q or q['status'] != 'pending':
+        return
+
+    admin_name = esc(update.effective_user.first_name)
+
     if action == "app":
         await DB.update_status(qid, "approved")
-        await query.edit_message_text(f"✅ Approved by {admin_name}\n\n{esc(q['question_text'])}", parse_mode=constants.ParseMode.HTML)
-        
-        try:
-            await context.bot.send_message(q['user_id'], "✅ Your question was approved and is now with the scholars!")
-        except Forbidden: pass
+        approved_text = (
+            f"✅ <b>Approved</b> by {admin_name}\n"
+            f"{DIV}\n"
+            f"{esc(q['question_text'])}"
+        )
+        await query.edit_message_text(approved_text, parse_mode=constants.ParseMode.HTML)
 
-        # Route to scholars
+        try:
+            await context.bot.send_message(
+                q['user_id'],
+                "✅ Your question was approved and is now with the scholars!"
+            )
+        except Forbidden:
+            pass
+
         await route_to_scholars(context, q)
+
     else:
         await DB.update_status(qid, "rejected")
-        await query.edit_message_text(f"❌ Rejected by {admin_name}\n\n{esc(q['question_text'])}", parse_mode=constants.ParseMode.HTML)
+        rejected_text = (
+            f"❌ <b>Rejected</b> by {admin_name}\n"
+            f"{DIV}\n"
+            f"{esc(q['question_text'])}"
+        )
+        await query.edit_message_text(rejected_text, parse_mode=constants.ParseMode.HTML)
+
         if NOTIFY_REJECTED:
-            try: await context.bot.send_message(q['user_id'], "❌ Sorry, your question was not approved for answering.")
-            except Forbidden: pass
+            try:
+                await context.bot.send_message(
+                    q['user_id'],
+                    "❌ Sorry, your question was not approved for answering."
+                )
+            except Forbidden:
+                pass
+
 
 async def route_to_scholars(context, q):
+    """
+    Routes an approved question to the scholars group.
+    Follow-ups are threaded (replied) under the original question's message.
+    """
     qid = q['id']
     is_fup = bool(q['parent_id'])
-    
-    # If follow-up, try to find original scholar
+
+    # Single DB fetch for parent — used for both thread anchor and scholar routing
+    parent = None
+    reply_params = None
     if is_fup:
         parent = await DB.get_question(q['parent_id'])
-        if parent and parent['scholar_id']:
-            scholar_id = parent['scholar_id']
-            await DB.update_status(qid, "answering", scholar_id=scholar_id)
-            await context.bot.send_message(
-                chat_id=SCHOLARS_GROUP_ID,
-                text=f"🔄 <b>Follow-up #ID_{qid}</b> (Original #ID_{q['parent_id']})\nRouting to previous <a href='tg://user?id={scholar_id}'>scholar</a>.\n\n{esc(q['question_text'])}\n\n💬 Please <b>REPLY</b> with your answer.",
-                reply_markup=ForceReply(selective=True),
-                parse_mode=constants.ParseMode.HTML
-            )
-            return
+        if parent and parent.get('scholars_msg_id'):
+            reply_params = ReplyParameters(message_id=parent['scholars_msg_id'])
+            logger.info(f"Threading follow-up #{qid} under scholars message {parent['scholars_msg_id']}")
 
-    # Normal routing or no previous scholar found
+    # If follow-up AND we know the previous scholar, route directly to them
+    if is_fup and parent and parent['scholar_id']:
+        scholar_id = parent['scholar_id']
+        await DB.update_status(qid, "answering", scholar_id=scholar_id)
+
+        sent = await context.bot.send_message(
+            chat_id=SCHOLARS_GROUP_ID,
+            text=fmt_scholars_followup(qid, q['parent_id'], q['question_text'], scholar_id=scholar_id),
+            reply_markup=ForceReply(selective=True),
+            reply_parameters=reply_params,
+            parse_mode=constants.ParseMode.HTML
+        )
+        await DB.save_scholars_msg_id(qid, sent.message_id)
+        return
+
+    # Normal routing (new question, or follow-up with no previous scholar)
     keyboard = [[InlineKeyboardButton("🙋 Claim & Answer", callback_data=f"sch_claim_{qid}")]]
-    await context.bot.send_message(
+    msg_text = (
+        fmt_scholars_followup(qid, q['parent_id'], q['question_text'])
+        if is_fup
+        else fmt_scholars_question(qid, q['question_text'])
+    )
+
+    sent = await context.bot.send_message(
         chat_id=SCHOLARS_GROUP_ID,
-        text=f"❓ <b>{'Follow-up' if is_fup else 'Question'} #ID_{qid}</b>\n\n{esc(q['question_text'])}",
+        text=msg_text,
         reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_parameters=reply_params,
         parse_mode=constants.ParseMode.HTML
     )
+    # Save message ID only for root questions (used to thread future follow-ups)
+    if not is_fup:
+        await DB.save_scholars_msg_id(qid, sent.message_id)
+
 
 async def handle_scholar_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-    
+    # query.answer() is called exactly once below, depending on outcome
+
     qid = int(query.data.split("_")[2])
     scholar = update.effective_user
-    
+
     q = await DB.get_question(qid)
     if not q or q['status'] != 'approved':
-        await query.answer("Already claimed or processed.", show_alert=True)
+        await query.answer("Already claimed or unavailable.", show_alert=True)
         return
 
+    await query.answer()
     await DB.update_status(qid, "answering", scholar_id=scholar.id)
-    await query.edit_message_text(f"🔒 <b>Claimed by @{scholar.username or scholar.first_name}</b>\n\n{esc(q['question_text'])}", parse_mode=constants.ParseMode.HTML)
-    
+
+    claimed_text = (
+        f"🔒 <b>Claimed</b> by @{esc(scholar.username or scholar.first_name)}\n"
+        f"{DIV}\n"
+        f"{esc(q['question_text'])}"
+    )
+    await query.edit_message_text(claimed_text, parse_mode=constants.ParseMode.HTML)
+
     await context.bot.send_message(
         chat_id=SCHOLARS_GROUP_ID,
-        text=f"💬 @{scholar.username or scholar.first_name}, please <b>REPLY</b> to this message with your answer for #ID_{qid}.",
+        text=(
+            f"💬 @{esc(scholar.username or scholar.first_name)}, please <b>REPLY</b> to this message "
+            f"with your answer for <code>#{qid}</code>."
+        ),
         reply_markup=ForceReply(selective=True),
         parse_mode=constants.ParseMode.HTML
     )
 
+
 async def handle_scholar_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message.reply_to_message or update.effective_chat.id != SCHOLARS_GROUP_ID: return
-    
+    if not update.message.reply_to_message or update.effective_chat.id != SCHOLARS_GROUP_ID:
+        return
+
     replied_text = update.message.reply_to_message.text or ""
-    match = re.search(r"#ID_(\d+)", replied_text)
-    if not match: return
-    
+    match = re.search(r"#(\d+)", replied_text)
+    if not match:
+        return
+
     qid = int(match.group(1))
     answer = update.message.text
     scholar_id = update.effective_user.id
-    
+
     q = await DB.get_question(qid)
-    if not q or q['status'] != 'answering': return
-    
-    # Check if the correct scholar is replying (allow reassignment for follow-ups so they don't lock forever)
+    if not q or q['status'] != 'answering':
+        return
+
+    # Only the assigned scholar may answer (unless it's a follow-up)
     if q['scholar_id'] and q['scholar_id'] != scholar_id:
         if not q['parent_id']:
             return
-    
+
     await DB.update_status(qid, "answered", answer=answer)
     await update.message.reply_text("✅ Answer published!")
-    
-    # Notify User
-    fup_kb = [[InlineKeyboardButton("💬 Ask Follow-up", callback_data=f"usr_fup_{qid}")]]
+
+    # Notify the user
+    fup_kb = [[InlineKeyboardButton("🔁 Ask Follow-up", callback_data=f"usr_fup_{qid}")]]
     try:
         await context.bot.send_message(
             q['user_id'],
-            f"🌟 <b>Your question has been answered!</b>\n\n<b>Q:</b> {esc(q['question_text'])}\n\n<b>A:</b> {esc(answer)}\n\n(Ref: #ID_{qid})",
+            fmt_answer_for_user(q['question_text'], answer, qid),
             reply_markup=InlineKeyboardMarkup(fup_kb),
             parse_mode=constants.ParseMode.HTML
         )
-    except Forbidden: pass
-    
-    # Post to Channel (Only for original questions, or maybe all?)
-    channel_text = f"❓ <b>Question:</b>\n{esc(q['question_text'])}\n\n💡 <b>Answer:</b>\n<tg-spoiler>{esc(answer)}</tg-spoiler>"
-    await context.bot.send_message(chat_id=PUBLIC_CHANNEL_ID, text=channel_text, parse_mode=constants.ParseMode.HTML)
+    except Forbidden:
+        pass
+
+    # Post to public channel
+    await context.bot.send_message(
+        chat_id=PUBLIC_CHANNEL_ID,
+        text=fmt_channel_post(q['question_text'], answer),
+        parse_mode=constants.ParseMode.HTML
+    )
+
 
 async def handle_user_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     _, _, qid = query.data.split("_")
     qid = int(qid)
     logger.info(f"User Callback: Follow-up button clicked for #ID_{qid}")
-    
-    # Save to Database (Reliable across restarts)
+
+    # Save to DB (reliable across restarts)
     await DB.set_pending_followup(update.effective_user.id, qid)
-    
-    # Send ForceReply (UI guidance)
+
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
-        text=f"💬 Please <b>REPLY</b> to this message with your follow-up question.\n\n(Target: #ID_{qid})",
+        text=(
+            f"🔁 <b>Follow-up for <code>#{qid}</code></b>\n\n"
+            f"Please <b>REPLY</b> to this message with your follow-up question."
+        ),
         reply_markup=ForceReply(selective=True),
         parse_mode=constants.ParseMode.HTML
     )
 
+
+# ─────────────────────────────────────────
 # 6. Health Check
+# ─────────────────────────────────────────
+
 async def handle_health(request):
     return web.Response(text="HEALTHY", status=200)
 
@@ -351,13 +524,17 @@ async def start_health_server():
     await site.start()
     logger.info(f"Health server on port {PORT}")
 
+
+# ─────────────────────────────────────────
 # 7. Main
+# ─────────────────────────────────────────
+
 async def main():
     if not TOKEN:
         logger.error("❌ TELEGRAM_BOT_TOKEN is missing!")
     if not DATABASE_URL:
         logger.error("❌ DATABASE_URL is missing!")
-    
+
     if not TOKEN or not DATABASE_URL:
         return
 
@@ -365,7 +542,7 @@ async def main():
     asyncio.create_task(start_health_server())
 
     app = Application.builder().token(TOKEN).build()
-    
+
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & filters.ChatType.PRIVATE, handle_user_message))
     app.add_handler(MessageHandler(filters.REPLY & filters.Chat(SCHOLARS_GROUP_ID), handle_scholar_reply))
@@ -377,9 +554,9 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    
-    # Keep alive
+
     await asyncio.Event().wait()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
