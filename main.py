@@ -8,6 +8,7 @@ from typing import Optional
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 from aiohttp import web
 from dotenv import load_dotenv
 
@@ -60,12 +61,12 @@ logger = logging.getLogger(__name__)
 # 3. Database Layer
 # ─────────────────────────────────────────
 
-async def get_db_conn():
-    return await psycopg.AsyncConnection.connect(DATABASE_URL, row_factory=dict_row)
+# Global pool variable
+pool: Optional[AsyncConnectionPool] = None
 
 async def init_db():
     """Initializes the database schema if it doesn't exist."""
-    async with await get_db_conn() as conn:
+    async with pool.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute("""
                 CREATE TABLE IF NOT EXISTS questions (
@@ -99,28 +100,28 @@ async def init_db():
 class DB:
     @staticmethod
     async def insert_question(user_id: int, text: str, parent_id: Optional[int] = None) -> int:
-        async with await get_db_conn() as conn:
+        async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     "INSERT INTO questions (user_id, question_text, parent_id) VALUES (%s, %s, %s) RETURNING id",
                     (user_id, text, parent_id)
                 )
                 row = await cur.fetchone()
-                await conn.commit()
+                # conn.commit() is handled by the context manager in pool.connection()
                 qid = row['id']
                 logger.info(f"Database: Inserted question #ID_{qid} (Parent: {parent_id})")
                 return qid
 
     @staticmethod
     async def get_question(qid: int):
-        async with await get_db_conn() as conn:
+        async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("SELECT * FROM questions WHERE id = %s", (qid,))
                 return await cur.fetchone()
 
     @staticmethod
     async def update_status(qid: int, status: str, scholar_id: Optional[int] = None, answer: Optional[str] = None):
-        async with await get_db_conn() as conn:
+        async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 if status == "answered":
                     await cur.execute(
@@ -134,31 +135,28 @@ class DB:
                     )
                 else:
                     await cur.execute("UPDATE questions SET status = %s WHERE id = %s", (status, qid))
-                await conn.commit()
 
     @staticmethod
     async def save_scholars_msg_id(qid: int, msg_id: int):
-        async with await get_db_conn() as conn:
+        async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     "UPDATE questions SET scholars_msg_id = %s WHERE id = %s",
                     (msg_id, qid)
                 )
-                await conn.commit()
 
     @staticmethod
     async def set_pending_followup(user_id: int, qid: int):
-        async with await get_db_conn() as conn:
+        async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     "INSERT INTO users (user_id, pending_followup_id) VALUES (%s, %s) ON CONFLICT (user_id) DO UPDATE SET pending_followup_id = %s",
                     (user_id, qid, qid)
                 )
-                await conn.commit()
 
     @staticmethod
     async def get_pending_followup(user_id: int) -> Optional[int]:
-        async with await get_db_conn() as conn:
+        async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("SELECT pending_followup_id FROM users WHERE user_id = %s", (user_id,))
                 row = await cur.fetchone()
@@ -166,10 +164,9 @@ class DB:
 
     @staticmethod
     async def clear_pending_followup(user_id: int):
-        async with await get_db_conn() as conn:
+        async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
-                await conn.commit()
 
 
 # ─────────────────────────────────────────
@@ -544,8 +541,13 @@ async def main():
     if not DATABASE_URL:
         logger.error("❌ DATABASE_URL is missing!")
 
-    if not TOKEN or not DATABASE_URL:
-        return
+    global pool
+    pool = AsyncConnectionPool(
+        conninfo=DATABASE_URL,
+        min_size=1,
+        max_size=10,
+        kwargs={"row_factory": dict_row}
+    )
 
     await init_db()
     asyncio.create_task(start_health_server())
@@ -564,7 +566,11 @@ async def main():
     await app.start()
     await app.updater.start_polling()
 
-    await asyncio.Event().wait()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        logger.info("Closing database pool...")
+        await pool.close()
 
 
 if __name__ == "__main__":
